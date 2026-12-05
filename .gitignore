@@ -1,0 +1,5 @@
+drill.db
+drill.db-wal
+drill.db-shm
+__pycache__/
+*.pyc

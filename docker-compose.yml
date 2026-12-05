@@ -1,0 +1,16 @@
+services:
+  disk-drill:
+    build: .
+    image: disk-drill:local
+    ports:
+      - "8000:8000"
+    environment:
+      # single drill disk: 64 x 4 KiB physical blocks = 512 logical 512 B sectors
+      DISK_BLOCKS: "64"
+      DB_PATH: /data/drill.db
+    volumes:
+      - drill-data:/data
+    restart: unless-stopped
+
+volumes:
+  drill-data:
