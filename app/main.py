@@ -16,6 +16,19 @@ translation layer for a single disk:
   round reports how many physical writes were actually attempted.
 
 State lives in SQLite: persisted blocks, write requests, round journal.
+
+Concurrency model (several service processes may share one DB volume):
+* The in-process ``_lock`` is only a cheap intra-process guard. Cross-process
+  exclusion comes from SQLite itself: every mutating request runs inside a
+  ``BEGIN IMMEDIATE`` transaction, so the round number, the persisted block
+  image, the pending queue, the write statuses and the round-journal row are
+  all read and committed under one database write lock.
+* A contending advance waits (``DB_BUSY_TIMEOUT_MS``) and then acts on the
+  latest committed state. If the lock is still unavailable, the request is
+  rejected with HTTP 409 and a ``Retry-After`` header; its transaction is
+  rolled back, so no round is consumed and no disk/write state changes.
+* SQLite commits a 4 KiB block image atomically, so concurrent reads see
+  either the complete pre-merge block or the complete post-merge block.
 """
 
 from __future__ import annotations
@@ -24,10 +37,12 @@ import json
 import os
 import sqlite3
 import threading
+import time
 from contextlib import asynccontextmanager, contextmanager
 from typing import Optional
 
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 # ---------------------------------------------------------------------------
@@ -41,7 +56,13 @@ DISK_BLOCKS = int(os.environ.get("DISK_BLOCKS", "64"))
 DISK_SECTORS = DISK_BLOCKS * SECTORS_PER_BLOCK
 DB_PATH = os.environ.get("DB_PATH", "drill.db")
 
-_lock = threading.Lock()  # serializes accept/advance/reset across worker threads
+# How long a mutating request may wait for the shared DB write lock. When it
+# expires the request is rejected (409, retry later) instead of proceeding on
+# stale state. The slight extra jitter is to avoid all waiters retrying in
+# lockstep. Keep this comfortably above the Compose healthcheck/HTTP timeout.
+DB_BUSY_TIMEOUT_MS = int(os.environ.get("DB_BUSY_TIMEOUT_MS", "5000"))
+
+_lock = threading.Lock()  # cheap intra-process guard; cross-process = SQLite IMMEDIATE tx
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -77,22 +98,70 @@ CREATE TABLE IF NOT EXISTS rounds (          -- one row per advanced round
 # DB helpers
 # ---------------------------------------------------------------------------
 def _connect() -> sqlite3.Connection:
-    conn = sqlite3.connect(DB_PATH, timeout=10)
+    # isolation_level=None -> we control transactions explicitly; nothing is
+    # auto-BEGUN by the first statement, which is exactly what used to let stale
+    # reads race outside the write transaction.
+    conn = sqlite3.connect(DB_PATH, timeout=DB_BUSY_TIMEOUT_MS / 1000,
+                           isolation_level=None)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA busy_timeout=5000")
+    # busy_timeout first: journal_mode=WAL needs a lock when the DB is first
+    # created, and both processes' startup init_db may race for it.
+    conn.execute("PRAGMA busy_timeout=%d" % DB_BUSY_TIMEOUT_MS)
+    for attempt in range(5):
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            break
+        except sqlite3.OperationalError as exc:
+            if not _is_lock_error(exc) or attempt == 4:
+                raise
+            time.sleep(0.1 * (attempt + 1))
+    conn.execute("PRAGMA synchronous=FULL")
     return conn
 
 
+def _is_lock_error(exc: sqlite3.OperationalError) -> bool:
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
+
+
+class RetryLater(Exception):
+    """The shared DB was still write-locked; the request changed nothing."""
+
+
 @contextmanager
-def db():
-    """One transaction per use: commit on success, rollback on any error."""
+def db(write: bool = False):
+    """One explicit transaction per use: commit on success, rollback on any error.
+
+    ``write=True`` opens with BEGIN IMMEDIATE, taking SQLite's database write
+    lock *before* any read. That is what makes the read-modify-write of a round
+    (current round, block image, pending queue, write statuses, journal row)
+    atomic across processes sharing the same DB file. Concurrent writers wait
+    (busy_timeout) and then see the latest committed state; if the lock can't
+    be had, RetryLater is raised and the transaction rolls back untouched.
+    """
     conn = _connect()
     try:
+        if write:
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as exc:
+                if not _is_lock_error(exc):
+                    raise
+                raise RetryLater from exc
         yield conn
-        conn.commit()
+        if write and conn.in_transaction:
+            try:
+                conn.execute("COMMIT")
+            except sqlite3.OperationalError as exc:
+                if not _is_lock_error(exc):
+                    raise
+                raise RetryLater from exc
     except BaseException:
-        conn.rollback()
+        if conn.in_transaction:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.OperationalError:
+                pass  # pragma: no cover - connection is being torn down anyway
         raise
     finally:
         conn.close()
@@ -101,9 +170,25 @@ def db():
 def init_db() -> None:
     parent = os.path.dirname(os.path.abspath(DB_PATH))
     os.makedirs(parent, exist_ok=True)
-    with db() as conn:
-        conn.executescript(SCHEMA)
-        conn.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('current_round', '0')")
+    # Two containers may start at the same time against a fresh volume; retry
+    # the schema transaction instead of letting one process fail to boot.
+    for attempt in range(10):
+        try:
+            with db(write=True) as conn:
+                # executescript would implicitly COMMIT the BEGIN IMMEDIATE, so
+                # run the (idempotent) DDL statements one by one inside the
+                # transaction.
+                for statement in SCHEMA.split(";"):
+                    if statement.strip():
+                        conn.execute(statement)
+                conn.execute(
+                    "INSERT OR IGNORE INTO meta(key, value) VALUES ('current_round', '0')"
+                )
+            return
+        except sqlite3.OperationalError as exc:
+            if not _is_lock_error(exc) or attempt == 9:
+                raise
+            time.sleep(0.2 * (attempt + 1))
 
 
 def _current_round(conn: sqlite3.Connection) -> int:
@@ -227,9 +312,24 @@ app = FastAPI(
         "Legacy 512-byte logical sector addressing on a 4 KiB physical disk. "
         "Accept numbered writes, advance rounds (max one whole-block physical "
         "write attempt per round, optional failure injection), read back only "
-        "what actually landed."
+        "what actually landed. Safe to run as several service processes sharing "
+        "one DB volume: a contending advance waits, then reports 409 (retry) if "
+        "the shared lock does not free up, without consuming a round."
     ),
 )
+
+
+@app.exception_handler(RetryLater)
+async def _retry_later_handler(_request, _exc):
+    # Nothing was committed: same round, same disk image, same write statuses.
+    return JSONResponse(
+        status_code=409,
+        headers={"Retry-After": "1"},
+        content={
+            "detail": "another process holds the disk write lock; retry this request",
+            "retryable": True,
+        },
+    )
 
 
 @app.get("/healthz", tags=["admin"])
@@ -260,7 +360,9 @@ def accept_write(req: WriteRequest):
         raise HTTPException(400, f"lba {req.lba} out of range: disk has {DISK_SECTORS} logical sectors")
     block_no, slot = divmod(req.lba, SECTORS_PER_BLOCK)
     offset = slot * SECTOR_SIZE
-    with _lock, db() as conn:
+    with _lock, db(write=True) as conn:
+        # BEGIN IMMEDIATE: round number, queue, image and journal all move
+        # together in one transaction shared by every service process.
         rnd = _current_round(conn)
         cur = conn.execute(
             "INSERT INTO writes(lba, block_no, offset_bytes, data, accepted_round) VALUES (?,?,?,?,?)",
@@ -302,6 +404,12 @@ def advance_round(req: Optional[AdvanceRequest] = None):
     `block_no`). All pending writes of that block merge in acceptance order
     onto the persisted image (read-modify-write). With `fail=true` the attempt
     is recorded but nothing is persisted and the requests stay pending.
+
+    Cross-process: the whole round (decide block, merge, persist, mark writes,
+    journal, bump round counter) is one BEGIN IMMEDIATE transaction. A contending
+    advance waits for the DB write lock and then works off the latest committed
+    disk image and pending queue. If the lock never frees within the busy timeout,
+    409 + Retry-After is returned and *nothing* is consumed or modified.
     """
     req = req or AdvanceRequest()
     if req.idle and req.fail:
@@ -311,11 +419,12 @@ def advance_round(req: Optional[AdvanceRequest] = None):
     if req.block_no is not None and req.block_no >= DISK_BLOCKS:
         raise HTTPException(400, f"block_no {req.block_no} out of range: disk has {DISK_BLOCKS} blocks")
 
-    with _lock, db() as conn:
+    with _lock, db(write=True) as conn:
         attempts = 0
         block_no: Optional[int] = None
         success: Optional[int] = None
         applied_ids: list[int] = []
+        rnd = _current_round(conn) + 1  # read *inside* the write lock
 
         if not req.idle:
             if req.block_no is not None:
@@ -351,16 +460,17 @@ def advance_round(req: Optional[AdvanceRequest] = None):
                         "INSERT OR REPLACE INTO blocks(block_no, data) VALUES (?,?)",
                         (block_no, bytes(image)),
                     )
-                    rnd_for_apply = _current_round(conn) + 1
+                    # This round's number is the completion round recorded on
+                    # writes, journal row and disk image alike — one commit.
                     for w in pending:
                         conn.execute(
-                            "UPDATE writes SET status='applied', applied_round=? WHERE id=?",
-                            (rnd_for_apply, w["id"]),
+                            "UPDATE writes SET status='applied', applied_round=? "
+                            "WHERE id=? AND status='pending'",
+                            (rnd, w["id"]),
                         )
                         applied_ids.append(w["id"])
                     success = 1
 
-        rnd = _current_round(conn) + 1
         conn.execute("UPDATE meta SET value=? WHERE key='current_round'", (str(rnd),))
         conn.execute(
             "INSERT INTO rounds(round_no, physical_write_attempts, block_no, fail_injected, success, applied_write_ids)"
@@ -423,12 +533,16 @@ def read_block(block_no: int):
 @app.get("/state", tags=["admin"])
 def state():
     with db() as conn:
+        # Explicit read transaction: round counter, queue and image counts are
+        # one consistent snapshot even while another process commits a round.
+        conn.execute("BEGIN")
         rnd = _current_round(conn)
         by_block = conn.execute(
             "SELECT block_no, COUNT(*) AS c FROM writes WHERE status='pending' "
             "GROUP BY block_no ORDER BY block_no"
         ).fetchall()
         persisted = conn.execute("SELECT COUNT(*) AS c FROM blocks").fetchone()["c"]
+        conn.execute("COMMIT")
     return {
         "current_round": rnd,
         "geometry": {
@@ -447,7 +561,7 @@ def state():
 @app.post("/reset", tags=["admin"])
 def reset():
     """Wipe disk image, write queue and round journal for a fresh drill."""
-    with _lock, db() as conn:
+    with _lock, db(write=True) as conn:
         conn.execute("DELETE FROM blocks")
         conn.execute("DELETE FROM writes")
         conn.execute("DELETE FROM rounds")
